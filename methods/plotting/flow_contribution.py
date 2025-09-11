@@ -12,24 +12,37 @@ import matplotlib.pyplot as plt
 from matplotlib import cm
 from matplotlib.colors import Normalize
 import matplotlib.colors as mcolors
+import matplotlib.dates as mdates
 
-from methods.utils.constants import mg_to_mcm
 from sklearn.preprocessing import MinMaxScaler
 
+from methods.plotting.styles import model_label_dict, model_colors_historic_reconstruction
+from methods.plotting.styles import base_model_colors
+from methods.plotting.styles import model_colors_historic_reconstruction
+from methods.utils.directories import fig_dir 
+
+from pywrdrb.utils.constants import mg_to_mcm
 from pywrdrb.pywr_drb_node_data import upstream_nodes_dict, downstream_node_lags, immediate_downstream_nodes_dict
 
 from pywrdrb.post.ensemble_metrics import ensemble_mean
-from pywrdrb.plotting.styles import model_label_dict, model_colors_historic_reconstruction
-from pywrdrb.plotting.styles import base_model_colors
-from pywrdrb.plotting.styles import model_colors_historic_reconstruction
 
-from pywrdrb.utils.constants import delTrenton_target, delMontague_target
 from pywrdrb.utils.lists import reservoir_list, reservoir_list_nyc, majorflow_list, drbc_lower_basin_reservoirs
-from pywrdrb.utils.directories import input_dir, fig_dir 
 from pywrdrb.utils.reservoir_data import get_reservoir_capacity
 from pywrdrb.utils.timeseries import subset_timeseries
 
-input_dir = input_dir.split("site-packages")[0]
+
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+from matplotlib.colors import LinearSegmentedColormap
+from mpl_toolkits.axes_grid1 import make_axes_locatable
+
+# Create a new colormap from white to the original 'Reds'
+# The colors are: white -> color_list
+orig_cmap = plt.get_cmap('Greys')
+n_colors = 256
+colors = ['white'] + [orig_cmap(i) for i in range(1, orig_cmap.N)]
+WhiteReds = LinearSegmentedColormap.from_list('WhiteReds', colors, N=n_colors)
+
 
 colors = ['#2166ac', '#4393c3', '#92c5de', 
             '#d1e5f0', '#f6e8c3', '#dfc27d', 
@@ -922,6 +935,70 @@ def plot_ensemble_node_flow_contributions(model,
     return (ax, ax_twin)
 
 
+def plot_node_percent_shortage(shortages,
+                               model, 
+                               node,
+                               cmap='Reds',
+                               start_date=None, end_date=None,
+                               ax=None):
+    """
+    Creates a plot showing the percentage of ensemble members where drought is 
+    occuring at a given timestep. The plot is a single dimension (time) in the horizontal
+    axis and a heatmap is used to illustrate the percentage of ensemble with shortage 
+    at the node of interest. 
+    
+    shortages dict{int: pd.DataFrame} : shortage data from simulation
+    """
+    
+    # First, re-arrange shortage, keeping only the node of interest
+    # realizations in the columns and datetime index
+    
+    realization_ids = list(shortages[model].keys())
+    
+    # pull data from dict and re-arrange in df
+    node_shortages = {}
+    for r in realization_ids:
+        vals = shortages[model][r].loc[:, node]
+        node_shortages[r] = vals
+    node_shortages_df = pd.DataFrame(node_shortages)
+    
+    if start_date is not None:
+        node_shortages_df = node_shortages_df.loc[start_date:,:]
+    if end_date is not None:
+        node_shortages_df = node_shortages_df.loc[:end_date,:]
+        
+    ## Calculate percent of realizations (columns) with shortage for each day
+    # replace zeros with na
+    node_shortages_df = node_shortages_df.replace(0, np.nan)
+    perc_node_shortages_df = node_shortages_df.notna().mean(axis=1)
+
+    #print min/max shortage percentages
+    print(f"Min percentage of ensemble with shortage at {node} during {start_date} period:", perc_node_shortages_df.min().min())
+    print(f"Max percentage of ensemble with shortage at {node} during {start_date} period:", perc_node_shortages_df.max().max())
+
+    # Plotting
+    if ax is None:
+        fig, ax = plt.subplots(figsize=(2, 6))
+    else:
+        ax = ax
+    
+    x0, x1 = mdates.date2num([perc_node_shortages_df.index[0],
+                            perc_node_shortages_df.index[-1]])
+    
+    ax.imshow(perc_node_shortages_df.values.reshape(1, -1), 
+              aspect='auto', 
+              cmap=cmap, 
+              vmin=0, vmax=1,
+              extent=[x0, x1, 0, 1],
+              origin='lower')
+    ax.set_yticks([])
+    ax.xaxis_date()
+    ax.xaxis.set_major_locator(mdates.MonthLocator(bymonth=[1, 7]))
+    ax.xaxis.set_major_formatter(mdates.DateFormatter('%m-%Y'))
+    ax.xaxis.set_minor_locator(plt.NullLocator())
+    ax.tick_params(axis='x', rotation=45, labelsize=8)
+    return ax
+
 def plot_NYC_release_components_combined(storages, 
                                          ffmp_level_boundaries, 
                                          model,
@@ -934,6 +1011,7 @@ def plot_NYC_release_components_combined(storages,
                                          inflows, 
                                          diversions, 
                                          consumptions,
+                                         shortages=None,
                                          all_mrf = None,
                                          colordict = base_model_colors, 
                                          start_date = None, end_date = None,
@@ -947,16 +1025,36 @@ def plot_NYC_release_components_combined(storages,
                                          q_lower_bound = 0.05,
                                          q_upper_bound = 0.95,
                                          smoothing_window=1,
+                                         add_shortage_binary_ax=False,
                                          fig_dir=fig_dir, 
                                          fig_dpi=200,
                                          save_svg=False,
                                          units='MGD'):
 
-    fig, axs = plt.subplots(3,1,figsize=(7,7), 
-                            gridspec_kw={'hspace':0.1},
-                            sharex=True)
+    # different settings based on 3 or 4 panels
+    if add_shortage_binary_ax:
+        assert shortages is not None, 'Must provide shortages if add_shortage_binary_ax is True.'
+        
+        n_rows = 4
+        labels = ['a)','b)','c)','d)']
+
+        # make gridspec ratio 1, 1, 1, 0.2
+        fig, axs = plt.subplots(n_rows,1,
+                                figsize=(7,7), 
+                                gridspec_kw={'hspace':0.1, 
+                                             'height_ratios': [1, 1, 1, 0.1]},
+                                sharex=True)
+
+    else:
+        n_rows = 3
+        labels= ['a)','b)','c)']
+
+        fig, axs = plt.subplots(n_rows,1,
+                                figsize=(7,7), 
+                                gridspec_kw={'hspace':0.1},
+                                sharex=True)
     fontsize = 8
-    labels = ['a)','b)','c)']
+    
 
     ########################################################
     ### subplot a: Reservoir modeled storages
@@ -1054,6 +1152,22 @@ def plot_NYC_release_components_combined(storages,
                  weight='bold',
                 fontsize=fontsize)
 
+    ### Add a binary axis for shortage events
+    
+    if add_shortage_binary_ax:
+        ax4 = axs[3]
+        ax4 = plot_node_percent_shortage(shortages=shortages,
+                                   model=model,
+                                   node=node,
+                                   cmap=WhiteReds,
+                                   start_date=start_date,
+                                   end_date=end_date,
+                                   ax=ax4)
+        ax4.annotate(labels[3], xy=(0.005, 0.975), 
+                    xycoords='axes fraction', ha='left', va='top', 
+                    weight='bold',
+                    fontsize=fontsize)
+
     ### Make a single legend for subplots b and c
     combine_axs = [ax2, ax2_twin, ax3, ax3_twin]
     handles, labels = get_subplot_handles_and_labels(combine_axs)
@@ -1061,14 +1175,21 @@ def plot_NYC_release_components_combined(storages,
                bbox_to_anchor=(0.5, -0.1), 
                fontsize=fontsize, ncol=3, frameon=False)
 
-
+    
     ### Clean up figure
-    plt.xlim(start_date, end_date)
+    # replace the single plt.xlim(...) at the end of plot_NYC_release_components_combined with:
+    for a in axs:
+        a.set_xlim(pd.to_datetime(start_date), pd.to_datetime(end_date))
+
     start_year = str(pd.to_datetime(start_date).year)
     end_year = str(pd.to_datetime(end_date).year)
     filename = f'NYC_release_components_combined_{model}_{node}_' + \
                 f'{start_year}_{end_year}' + \
                 f'{"logscale" if use_log else ""}'
+    
+    if add_shortage_binary_ax:
+        filename += '_with_shortage'
+
     if save_svg:
         plt.savefig(f'{fig_dir}/{filename}.svg',
                     bbox_inches='tight', dpi=fig_dpi)
